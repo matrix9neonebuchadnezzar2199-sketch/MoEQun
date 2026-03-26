@@ -1,25 +1,17 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
-MoeQun (萌えキュン) - MoEモデルのエキスパートをメモリ階層に自動最適配置
+MoeQun (萌えキュン) v0.2.0 — MoE Smart Expert Placement
+https://github.com/matrix9neonebuchadnezzar2199-sketch/MoEQun
 
-"Your experts go where they belong — kyun!"
-
-MoEモデルの常時アクティブ部分 (Attention, Dense FFN, Shared Expert) を
-VRAM (高速側) に、ルーティングエキスパート (大部分の重み) をシステムRAM
-(低速側) に自動配置し、llama.cpp を最適な設定で起動するラッパーツール。
-
-NVIDIA (CUDA) / AMD (ROCm) 自動検出対応。
-
-License: MIT
+llama.cpp の自動取得 → GGUF 解析 → MoE 最適配置 → 推論起動
+Python 3.10+ 標準ライブラリのみ。pip 不要。
 """
 
-__version__ = "0.1.0"
-__app_name__ = "MoeQun"
+__version__ = "0.2.0"
 
 import argparse
+import io
 import json
-import math
 import os
 import platform
 import re
@@ -27,76 +19,53 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
+import tempfile
+import textwrap
+import time
+import urllib.error
+import urllib.request
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-# ============================================================
-# アスキーアートバナー
-# ============================================================
+# ────────────────────────────────────────────
+# 定数
+# ────────────────────────────────────────────
+VRAM_SAFETY = 0.85          # VRAM の 85% まで使う
+KV_MB_PER_1K_TOKENS = 0.5   # MiB per 1k tokens (概算、モデル依存)
+LLAMA_CPP_RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+BIN_DIR_NAME = "bin"
 
 BANNER = r"""
-  ╔══════════════════════════════════════════════════╗
-  ║                                                  ║
-  ║    ╔╦╗╔═╗╔═╗╔═╗ ╦ ╦╔╗╔                         ║
-  ║    ║║║║ ║║╣ ║═╬╗║ ║║║║   v{version}             ║
-  ║    ╩ ╩╚═╝╚═╝╚═╝╚╚═╝╝╚╝                         ║
-  ║                                                  ║
-  ║    萌えキュン - MoE Smart Expert Placement        ║
-  ║    "Your experts go where they belong — kyun!"   ║
-  ║                                                  ║
-  ╚══════════════════════════════════════════════════╝
-""".format(version=__version__)
+  __  __            ___
+ |  \/  | ___   ___/ _ \ _   _ _ __
+ | |\/| |/ _ \ / _ \ | | | | | | '_ \
+ | |  | | (_) |  __/ |_| | |_| | | | |
+ |_|  |_|\___/ \___|\__\_\\__,_|_| |_|
+          萌えキュン  v{ver}
+  MoE Smart Expert Placement for llama.cpp
+"""
 
+# ────────────────────────────────────────────
+# GGUF パーサー (最小実装)
+# ────────────────────────────────────────────
+GGUF_MAGIC = 0x46554747  # "GGUF"
 
-# ============================================================
-# GGUF パーサー
-# ============================================================
-
-GGUF_MAGIC = 0x46475547  # "GGUF"
-
-GGUF_METADATA_VALUE_TYPE = {
-    0: ("uint8", "B", 1),
-    1: ("int8", "b", 1),
-    2: ("uint16", "H", 2),
-    3: ("int16", "h", 2),
-    4: ("uint32", "I", 4),
-    5: ("int32", "i", 4),
-    6: ("float32", "f", 4),
-    7: ("bool", "?", 1),
-    8: ("string", None, None),
-    9: ("array", None, None),
-    10: ("uint64", "Q", 8),
-    11: ("int64", "q", 8),
-    12: ("float64", "d", 8),
-}
-
-# GGML量子化タイプごとのバイト/要素 (概算)
-GGML_TYPE_BPE = {
-    0: 4.0,      # F32
-    1: 2.0,      # F16
-    2: 0.5625,   # Q4_0   (18 bytes / 32 elements)
-    3: 0.625,    # Q4_1   (20 / 32)
-    6: 0.6875,   # Q5_0   (22 / 32)
-    7: 0.75,     # Q5_1   (24 / 32)
-    8: 1.0625,   # Q8_0   (34 / 32)
-    9: 1.125,    # Q8_1   (36 / 32)
-    10: 0.5625,  # Q2_K   (18 / 32)  概算
-    11: 0.6875,  # Q3_K   (22 / 32)  概算
-    12: 0.5625,  # Q4_K   (18 / 32)  概算
-    13: 0.6875,  # Q5_K   (22 / 32)  概算
-    14: 1.0625,  # Q6_K   (34 / 32)  概算
-    15: 0.5,     # IQ2_XXS
-    16: 0.5625,  # IQ2_XS
-    17: 0.625,   # IQ3_XXS
-    18: 0.5,     # IQ1_S
-    19: 0.5625,  # IQ4_NL
-    20: 0.6875,  # IQ3_S
-    21: 0.75,    # IQ2_S
-    22: 0.5625,  # IQ4_XS
-    28: 1.0,     # BF16
-    30: 1.0,     # Q8_0_X2  概算
-}
+GGUF_TYPE_UINT8   = 0
+GGUF_TYPE_INT8    = 1
+GGUF_TYPE_UINT16  = 2
+GGUF_TYPE_INT16   = 3
+GGUF_TYPE_UINT32  = 4
+GGUF_TYPE_INT32   = 5
+GGUF_TYPE_FLOAT32 = 6
+GGUF_TYPE_BOOL    = 7
+GGUF_TYPE_STRING  = 8
+GGUF_TYPE_ARRAY   = 9
+GGUF_TYPE_UINT64  = 10
+GGUF_TYPE_INT64   = 11
+GGUF_TYPE_FLOAT64 = 12
 
 
 def _read_string(f) -> str:
@@ -105,757 +74,1233 @@ def _read_string(f) -> str:
 
 
 def _read_value(f, vtype: int):
-    if vtype == 8:  # string
+    if vtype == GGUF_TYPE_UINT8:
+        return struct.unpack("<B", f.read(1))[0]
+    elif vtype == GGUF_TYPE_INT8:
+        return struct.unpack("<b", f.read(1))[0]
+    elif vtype == GGUF_TYPE_UINT16:
+        return struct.unpack("<H", f.read(2))[0]
+    elif vtype == GGUF_TYPE_INT16:
+        return struct.unpack("<h", f.read(2))[0]
+    elif vtype == GGUF_TYPE_UINT32:
+        return struct.unpack("<I", f.read(4))[0]
+    elif vtype == GGUF_TYPE_INT32:
+        return struct.unpack("<i", f.read(4))[0]
+    elif vtype == GGUF_TYPE_FLOAT32:
+        return struct.unpack("<f", f.read(4))[0]
+    elif vtype == GGUF_TYPE_BOOL:
+        return struct.unpack("<?", f.read(1))[0]
+    elif vtype == GGUF_TYPE_STRING:
         return _read_string(f)
-    elif vtype == 9:  # array
-        atype = struct.unpack("<I", f.read(4))[0]
-        alen = struct.unpack("<Q", f.read(8))[0]
-        return [_read_value(f, atype) for _ in range(alen)]
+    elif vtype == GGUF_TYPE_UINT64:
+        return struct.unpack("<Q", f.read(8))[0]
+    elif vtype == GGUF_TYPE_INT64:
+        return struct.unpack("<q", f.read(8))[0]
+    elif vtype == GGUF_TYPE_FLOAT64:
+        return struct.unpack("<d", f.read(8))[0]
+    elif vtype == GGUF_TYPE_ARRAY:
+        elem_type = struct.unpack("<I", f.read(4))[0]
+        count = struct.unpack("<Q", f.read(8))[0]
+        return [_read_value(f, elem_type) for _ in range(count)]
     else:
-        info = GGUF_METADATA_VALUE_TYPE.get(vtype)
-        if info is None:
-            raise ValueError(f"Unknown GGUF metadata type: {vtype}")
-        _, fmt, size = info
-        return struct.unpack(f"<{fmt}", f.read(size))[0]
-
-
-@dataclass
-class TensorEntry:
-    name: str
-    n_dims: int
-    dims: list[int]
-    dtype: int
-    offset: int
-    size_bytes: int
+        raise ValueError(f"Unknown GGUF value type: {vtype}")
 
 
 @dataclass
 class GGUFModelInfo:
-    """GGUFファイルから抽出したモデル情報"""
-    path: str
-    architecture: str = ""
-    num_layers: int = 0
-    num_experts: int = 0
-    num_experts_used: int = 0
-    num_attention_heads: int = 0
-    num_kv_heads: int = 0
-    embedding_length: int = 0
-    has_shared_experts: bool = False
-    num_shared_experts: int = 0
-    total_size_bytes: int = 0
-    tensors: list[TensorEntry] = field(default_factory=list)
+    file_path: str = ""
+    file_size_gb: float = 0.0
+    arch: str = "unknown"
+    n_layers: int = 0
+    n_experts: int = 0
+    n_experts_used: int = 0
+    n_embd: int = 0
+    n_head: int = 0
+    n_head_kv: int = 0
+    vocab_size: int = 0
+    context_length: int = 0
+    is_moe: bool = False
+    sparsity: float = 0.0
     metadata: dict = field(default_factory=dict)
-
-    @property
-    def is_moe(self) -> bool:
-        return self.num_experts > 1
-
-    @property
-    def expert_sparsity(self) -> float:
-        """スパース率: 1トークンあたり使われないエキスパートの割合"""
-        if self.num_experts <= 0:
-            return 0.0
-        return 1.0 - (self.num_experts_used / self.num_experts)
-
-    def tensor_size_map(self) -> dict[str, int]:
-        """テンソル名 → サイズ"""
-        return {t.name: t.size_bytes for t in self.tensors}
-
-    def always_active_size(self) -> int:
-        """常時アクティブなテンソルの合計サイズ"""
-        return sum(t.size_bytes for t in self.tensors
-                   if not _is_routed_expert(t.name))
-
-    def routed_expert_size(self) -> int:
-        """ルーティングエキスパートの合計サイズ"""
-        return sum(t.size_bytes for t in self.tensors
-                   if _is_routed_expert(t.name))
-
-    def expert_size_per_layer(self) -> dict[int, int]:
-        """レイヤーID → そのレイヤーのルーティングエキスパートサイズ"""
-        result: dict[int, int] = {}
-        for t in self.tensors:
-            if _is_routed_expert(t.name):
-                m = re.search(r"blk\.(\d+)\.", t.name)
-                if m:
-                    lid = int(m.group(1))
-                    result[lid] = result.get(lid, 0) + t.size_bytes
-        return result
-
-    def dense_layer_ids(self) -> list[int]:
-        """MoEエキスパートを持たない (Dense) レイヤーのID一覧"""
-        expert_layers = set(self.expert_size_per_layer().keys())
-        return [i for i in range(self.num_layers) if i not in expert_layers]
+    tensor_names: list = field(default_factory=list)
+    tensor_sizes: dict = field(default_factory=dict)  # name -> bytes
+    # 推定サイズ (GB)
+    est_attention_gb: float = 0.0
+    est_expert_per_layer_gb: float = 0.0
+    est_total_experts_gb: float = 0.0
+    est_non_expert_gb: float = 0.0
 
 
-# ルーティングエキスパート判定パターン
-_ROUTED_EXPERT_PATTERNS = [
-    re.compile(r"ffn_(up|gate|down)_exps"),
-    re.compile(r"\.experts\.\d+\."),
-    re.compile(r"\.moe\.experts\."),
-    re.compile(r"ffn_exp_"),
-]
+def parse_gguf(path: str) -> GGUFModelInfo:
+    """GGUF ファイルのヘッダ+メタデータを読み取り ModelInfo を返す"""
+    info = GGUFModelInfo()
+    info.file_path = path
+    info.file_size_gb = os.path.getsize(path) / (1024 ** 3)
 
-
-def _is_routed_expert(name: str) -> bool:
-    return any(p.search(name) for p in _ROUTED_EXPERT_PATTERNS)
-
-
-def parse_gguf(filepath: str) -> GGUFModelInfo:
-    """GGUFファイルを解析"""
-    info = GGUFModelInfo(path=filepath)
-
-    with open(filepath, "rb") as f:
+    with open(path, "rb") as f:
         magic = struct.unpack("<I", f.read(4))[0]
         if magic != GGUF_MAGIC:
-            raise ValueError(f"GGUFファイルではありません (magic: {hex(magic)})")
+            raise ValueError(f"Not a GGUF file (magic: {hex(magic)})")
 
         version = struct.unpack("<I", f.read(4))[0]
         n_tensors = struct.unpack("<Q", f.read(8))[0]
-        n_metadata = struct.unpack("<Q", f.read(8))[0]
+        n_kv = struct.unpack("<Q", f.read(8))[0]
 
-        # メタデータ
-        metadata = {}
-        for _ in range(n_metadata):
+        # メタデータ読み取り
+        meta = {}
+        for _ in range(n_kv):
             key = _read_string(f)
             vtype = struct.unpack("<I", f.read(4))[0]
-            value = _read_value(f, vtype)
-            metadata[key] = value
+            val = _read_value(f, vtype)
+            meta[key] = val
 
-        info.metadata = metadata
+        info.metadata = meta
 
-        arch = metadata.get("general.architecture", "unknown")
-        info.architecture = arch
-        p = f"{arch}."
-
-        info.num_layers = metadata.get(f"{p}block_count", 0)
-        info.num_experts = metadata.get(f"{p}expert_count", 0)
-        info.num_experts_used = metadata.get(f"{p}expert_used_count", 0)
-        info.num_attention_heads = metadata.get(f"{p}attention.head_count", 0)
-        info.num_kv_heads = metadata.get(
-            f"{p}attention.head_count_kv",
-            info.num_attention_heads
-        )
-        info.embedding_length = metadata.get(f"{p}embedding_length", 0)
-
-        n_shared = metadata.get(f"{p}expert_shared_count", 0)
-        info.num_shared_experts = n_shared
-        info.has_shared_experts = n_shared > 0
-
-        # テンソル
-        tensors = []
+        # テンソル情報読み取り
+        tensor_info_list = []
         for _ in range(n_tensors):
             tname = _read_string(f)
             n_dims = struct.unpack("<I", f.read(4))[0]
             dims = [struct.unpack("<Q", f.read(8))[0] for _ in range(n_dims)]
             ttype = struct.unpack("<I", f.read(4))[0]
             offset = struct.unpack("<Q", f.read(8))[0]
+            info.tensor_names.append(tname)
+            tensor_info_list.append((tname, dims, ttype, offset))
 
-            n_elements = math.prod(dims) if dims else 0
-            bpe = GGML_TYPE_BPE.get(ttype, 2.0)
-            size_bytes = int(n_elements * bpe)
+    # メタデータから情報抽出
+    def _get(key_suffix, default=0):
+        for k, v in meta.items():
+            if k.endswith(key_suffix):
+                return v
+        return default
 
-            tensors.append(TensorEntry(
-                name=tname,
-                n_dims=n_dims,
-                dims=dims,
-                dtype=ttype,
-                offset=offset,
-                size_bytes=size_bytes,
-            ))
+    info.arch = _get(".architecture", _get("general.architecture", "unknown"))
+    info.n_layers = int(_get(".block_count", _get("block_count", 0)))
+    info.n_experts = int(_get(".expert_count", 0))
+    info.n_experts_used = int(_get(".expert_used_count", 0))
+    info.n_embd = int(_get(".embedding_length", 0))
+    info.n_head = int(_get(".attention.head_count", 0))
+    info.n_head_kv = int(_get(".attention.head_count_kv", 0))
+    info.vocab_size = int(_get(".vocab_size", 0))
+    info.context_length = int(_get(".context_length", 0))
 
-        info.tensors = tensors
-        info.total_size_bytes = sum(t.size_bytes for t in tensors)
+    info.is_moe = info.n_experts > 1
+    if info.is_moe and info.n_experts > 0 and info.n_experts_used > 0:
+        info.sparsity = 1.0 - (info.n_experts_used / info.n_experts)
+    else:
+        info.sparsity = 0.0
+
+    # テンソルサイズ推定 (ファイルサイズベース近似)
+    # ヘッダ以降のデータ領域を n_tensors で割った概算
+    expert_tensors = [t for t in info.tensor_names
+                      if re.search(r"(ffn_(gate|down|up)_exps|experts?\.\d+\.|expert_gate|ffn_moe)", t)]
+    if not expert_tensors:
+        # フォールバック: "exp" を含むテンソル (embedding/output 除く)
+        expert_tensors = [t for t in info.tensor_names
+                          if "exp" in t.lower()
+                          and not t.startswith("token_")
+                          and not t.startswith("output")]
+
+    non_expert_tensors = [t for t in info.tensor_names if t not in expert_tensors]
+
+    total_tensors = len(info.tensor_names)
+    if total_tensors > 0:
+        avg_tensor_gb = info.file_size_gb / total_tensors
+        info.est_total_experts_gb = len(expert_tensors) * avg_tensor_gb
+        info.est_non_expert_gb = len(non_expert_tensors) * avg_tensor_gb
+
+        if info.n_layers > 0 and len(expert_tensors) > 0:
+            info.est_expert_per_layer_gb = info.est_total_experts_gb / info.n_layers
+    else:
+        info.est_non_expert_gb = info.file_size_gb
+
+    # Attention 層推定 (非エキスパートの ~60% がアテンション)
+    attn_tensors = [t for t in non_expert_tensors
+                    if any(k in t for k in ["attn_", "self_attn", "attention"])]
+    if attn_tensors:
+        info.est_attention_gb = len(attn_tensors) * avg_tensor_gb if total_tensors > 0 else 0
+    else:
+        info.est_attention_gb = info.est_non_expert_gb * 0.6
 
     return info
 
 
-# ============================================================
-# ハードウェア検出
-# ============================================================
-
+# ────────────────────────────────────────────
+# GPU 検出
+# ────────────────────────────────────────────
 @dataclass
 class GPUInfo:
-    index: int
-    name: str
-    vram_total_bytes: int
-    vram_free_bytes: int
-    backend: str  # "cuda" | "rocm" | "metal"
-
-    @property
-    def vram_total_gb(self) -> float:
-        return self.vram_total_bytes / (1024**3)
-
-    @property
-    def vram_free_gb(self) -> float:
-        return self.vram_free_bytes / (1024**3)
-
-    @property
-    def device_tag(self) -> str:
-        """llama.cppの -ot で使うデバイス名"""
-        if self.backend == "cuda":
-            return f"CUDA{self.index}"
-        elif self.backend == "rocm":
-            return f"HIP{self.index}"
-        elif self.backend == "metal":
-            return "Metal"
-        return f"CUDA{self.index}"
+    name: str = "Unknown"
+    vram_total_mb: int = 0
+    vram_free_mb: int = 0
+    backend: str = "cpu"      # cuda, rocm, metal, vulkan, cpu
+    cuda_version: str = ""
+    index: int = 0
 
 
-def detect_gpus() -> list[GPUInfo]:
-    gpus: list[GPUInfo] = []
-
-    # NVIDIA
-    if shutil.which("nvidia-smi"):
-        try:
-            r = subprocess.run(
-                ["nvidia-smi",
-                 "--query-gpu=index,name,memory.total,memory.free",
-                 "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=10
-            )
-            for line in r.stdout.strip().split("\n"):
-                if not line.strip():
-                    continue
-                parts = [p.strip() for p in line.split(",")]
+def _detect_nvidia() -> list[GPUInfo]:
+    gpus = []
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi",
+             "--query-gpu=index,name,memory.total,memory.free",
+             "--format=csv,noheader,nounits"],
+            text=True, stderr=subprocess.DEVNULL, timeout=10
+        )
+        for line in out.strip().split("\n"):
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 4:
                 gpus.append(GPUInfo(
-                    index=int(parts[0]),
                     name=parts[1],
-                    vram_total_bytes=int(parts[2]) * 1024 * 1024,
-                    vram_free_bytes=int(parts[3]) * 1024 * 1024,
+                    vram_total_mb=int(float(parts[2])),
+                    vram_free_mb=int(float(parts[3])),
                     backend="cuda",
+                    index=int(parts[0]),
                 ))
-        except Exception:
-            pass
+    except (FileNotFoundError, subprocess.TimeoutExpired, subprocess.CalledProcessError):
+        pass
+    return gpus
 
-    # AMD
-    if not gpus and shutil.which("rocm-smi"):
-        try:
-            r = subprocess.run(
-                ["rocm-smi", "--showmeminfo", "vram", "--json"],
-                capture_output=True, text=True, timeout=10
-            )
-            data = json.loads(r.stdout)
-            for key, val in data.items():
-                if not key.startswith("card"):
-                    continue
-                idx = int(re.sub(r"[^0-9]", "", key))
-                total = int(val.get("VRAM Total Memory (B)", 0))
-                used = int(val.get("VRAM Total Used Memory (B)", 0))
 
-                # GPU名の取得
-                gpu_name = f"AMD Radeon (card{idx})"
-                try:
-                    r2 = subprocess.run(
-                        ["rocm-smi", "--showproductname", "--json"],
-                        capture_output=True, text=True, timeout=5
-                    )
-                    name_data = json.loads(r2.stdout)
-                    card_key = f"card{idx}"
-                    if card_key in name_data:
-                        gpu_name = name_data[card_key].get(
-                            "Card SKU", gpu_name
-                        )
-                except Exception:
-                    pass
-
+def _detect_amd() -> list[GPUInfo]:
+    gpus = []
+    try:
+        out = subprocess.check_output(
+            ["rocm-smi", "--showmeminfo", "vram", "--json"],
+            text=True, stderr=subprocess.DEVNULL, timeout=10
+        )
+        data = json.loads(out)
+        idx = 0
+        for card_key, card_val in data.items():
+            if not isinstance(card_val, dict):
+                continue
+            total = 0
+            used = 0
+            for k, v in card_val.items():
+                kl = k.lower()
+                if "total" in kl and "vram" in kl:
+                    total = int(v) // (1024 * 1024)
+                if "used" in kl and "vram" in kl:
+                    used = int(v) // (1024 * 1024)
+            if total > 0:
                 gpus.append(GPUInfo(
-                    index=idx,
-                    name=gpu_name,
-                    vram_total_bytes=total,
-                    vram_free_bytes=total - used,
+                    name=card_key,
+                    vram_total_mb=total,
+                    vram_free_mb=total - used,
                     backend="rocm",
+                    index=idx,
                 ))
-        except Exception:
-            pass
+                idx += 1
+    except (FileNotFoundError, subprocess.TimeoutExpired,
+            subprocess.CalledProcessError, json.JSONDecodeError):
+        pass
 
-    # macOS Metal (簡易)
-    if not gpus and platform.system() == "Darwin":
+    # rocm-smi --json が使えなかった場合のフォールバック
+    if not gpus:
         try:
-            r = subprocess.run(
-                ["system_profiler", "SPDisplaysDataType", "-json"],
-                capture_output=True, text=True, timeout=10
+            out = subprocess.check_output(
+                ["rocm-smi"], text=True, stderr=subprocess.DEVNULL, timeout=10
             )
-            data = json.loads(r.stdout)
-            displays = data.get("SPDisplaysDataType", [])
-            for i, d in enumerate(displays):
-                vram_str = d.get("sppci_vram", "0")
-                vram_mb = int(re.sub(r"[^0-9]", "", vram_str) or "0")
-                gpus.append(GPUInfo(
-                    index=i,
-                    name=d.get("sppci_model", "Apple GPU"),
-                    vram_total_bytes=vram_mb * 1024 * 1024,
-                    vram_free_bytes=vram_mb * 1024 * 1024,  # macOSは動的
-                    backend="metal",
-                ))
-        except Exception:
+            # 簡易パース: "GPU[0]" 行があれば検出
+            for line in out.split("\n"):
+                m = re.search(r"GPU\[(\d+)\]", line)
+                if m:
+                    gpus.append(GPUInfo(
+                        name=f"AMD GPU {m.group(1)}",
+                        vram_total_mb=0,
+                        vram_free_mb=0,
+                        backend="rocm",
+                        index=int(m.group(1)),
+                    ))
+        except (FileNotFoundError, subprocess.TimeoutExpired,
+                subprocess.CalledProcessError):
             pass
 
     return gpus
 
 
-def get_available_ram_bytes() -> int:
+def _detect_metal() -> list[GPUInfo]:
+    if platform.system() != "Darwin":
+        return []
+    gpus = []
     try:
-        if platform.system() == "Linux":
+        out = subprocess.check_output(
+            ["system_profiler", "SPDisplaysDataType", "-json"],
+            text=True, stderr=subprocess.DEVNULL, timeout=10
+        )
+        data = json.loads(out)
+        for item in data.get("SPDisplaysDataType", []):
+            name = item.get("sppci_model", "Apple GPU")
+            # macOS は unified memory → システム RAM を報告
+            vram_str = item.get("spdisplays_vram", "0")
+            m = re.search(r"(\d+)", str(vram_str))
+            vram_mb = int(m.group(1)) * 1024 if m else 0  # GB→MB
+            gpus.append(GPUInfo(
+                name=name,
+                vram_total_mb=vram_mb,
+                vram_free_mb=vram_mb,
+                backend="metal",
+                index=0,
+            ))
+    except (FileNotFoundError, subprocess.TimeoutExpired,
+            subprocess.CalledProcessError, json.JSONDecodeError):
+        pass
+    return gpus
+
+# ────────────────────────────────────────────
+# Windows WMI フォールバック検出
+# ────────────────────────────────────────────
+def _detect_wmi_windows() -> list[GPUInfo]:
+    """nvidia-smi / rocm-smi が無い環境で WMI から GPU を検出"""
+    if platform.system() != "Windows":
+        return []
+    gpus = []
+    try:
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_VideoController | "
+             "Select-Object Name, AdapterRAM, DriverVersion, "
+             "VideoModeDescription, PNPDeviceID | ConvertTo-Json"],
+            text=True, stderr=subprocess.DEVNULL, timeout=15
+        )
+        data = json.loads(out)
+        if isinstance(data, dict):
+            data = [data]
+
+        idx = 0
+        for item in data:
+            name = item.get("Name", "")
+            adapter_ram = item.get("AdapterRAM", 0) or 0
+            pnp_id = item.get("PNPDeviceID", "").upper()
+
+            # 内蔵 GPU (Microsoft Basic, Intel UHD 等) はスキップ
+            if "MICROSOFT BASIC" in name.upper():
+                continue
+
+            # VRAM 推定: WMI の AdapterRAM は 4GB 以上で不正確なことが多い
+            vram_mb = int(adapter_ram) // (1024 * 1024) if adapter_ram else 0
+
+            # 既知の GPU の VRAM を補正
+            vram_override = _lookup_known_vram(name)
+            if vram_override > 0:
+                vram_mb = vram_override
+
+            # バックエンド判定
+            name_upper = name.upper()
+            if any(k in name_upper for k in ["RADEON", "AMD", "RX "]):
+                backend = "rocm"
+            elif any(k in name_upper for k in ["NVIDIA", "GEFORCE", "RTX", "GTX", "QUADRO"]):
+                backend = "cuda"
+            elif "INTEL" in name_upper:
+                backend = "vulkan"
+            else:
+                backend = "vulkan"
+
+            gpus.append(GPUInfo(
+                name=name,
+                vram_total_mb=vram_mb,
+                vram_free_mb=int(vram_mb * 0.90),  # 空きは90%推定
+                backend=backend,
+                index=idx,
+            ))
+            idx += 1
+
+    except (FileNotFoundError, subprocess.TimeoutExpired,
+            subprocess.CalledProcessError, json.JSONDecodeError):
+        pass
+    return gpus
+
+
+def _lookup_known_vram(name: str) -> int:
+    """既知の GPU 名から正確な VRAM (MB) を返す"""
+    table = {
+        "7900 XTX": 24576,
+        "7900 XT":  20480,
+        "7900 GRE": 16384,
+        "7800 XT":  16384,
+        "7700 XT":  12288,
+        "7600 XT":  16384,
+        "7600":     8192,
+        "9070 XT":  16384,
+        "9070":     16384,
+        "RTX 5090": 32768,
+        "RTX 5080": 16384,
+        "RTX 5070 TI": 16384,
+        "RTX 5070": 12288,
+        "RTX 4090": 24576,
+        "RTX 4080": 16384,
+        "RTX 4070 TI SUPER": 16384,
+        "RTX 4070 TI": 12288,
+        "RTX 4070 SUPER": 12288,
+        "RTX 4070": 12288,
+        "RTX 4060 TI": 16384,  # 16GB版
+        "RTX 4060": 8192,
+        "RTX 3090 TI": 24576,
+        "RTX 3090": 24576,
+        "RTX 3080 TI": 12288,
+        "RTX 3080": 12288,
+        "RTX 3070 TI": 8192,
+        "RTX 3070": 8192,
+    }
+    name_upper = name.upper()
+    # 長い名前から順にマッチ (TI SUPER → TI → 無印)
+    for key in sorted(table.keys(), key=len, reverse=True):
+        if key.upper() in name_upper:
+            return table[key]
+    return 0
+
+
+def detect_gpus() -> list[GPUInfo]:
+    """すべてのバックエンドを試行して GPU リストを返す"""
+    # 1) nvidia-smi
+    gpus = _detect_nvidia()
+    if gpus:
+        return gpus
+
+    # 2) rocm-smi
+    gpus = _detect_amd()
+    if gpus:
+        return gpus
+
+    # 3) macOS Metal
+    gpus = _detect_metal()
+    if gpus:
+        return gpus
+
+    # 4) Windows WMI フォールバック
+    gpus = _detect_wmi_windows()
+    if gpus:
+        return gpus
+
+    return []
+
+def get_system_ram_mb() -> int:
+    """システム RAM (MB) を返す"""
+    if platform.system() == "Windows":
+        try:
+            import ctypes
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(stat)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
+            return int(stat.ullAvailPhys // (1024 * 1024))
+        except Exception:
+            return 0
+    elif platform.system() == "Darwin":
+        try:
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"],
+                                          text=True, timeout=5)
+            return int(out.strip()) // (1024 * 1024)
+        except Exception:
+            return 0
+    else:
+        try:
             with open("/proc/meminfo") as f:
                 for line in f:
                     if line.startswith("MemAvailable:"):
-                        return int(line.split()[1]) * 1024
-        elif platform.system() == "Darwin":
-            # macOS: vm_stat から空きページ数を概算
-            r = subprocess.run(
-                ["vm_stat"], capture_output=True, text=True
-            )
-            free = 0
-            for line in r.stdout.split("\n"):
-                if "Pages free" in line or "Pages inactive" in line:
-                    m = re.search(r"(\d+)", line.split(":")[1])
-                    if m:
-                        free += int(m.group(1)) * 4096
-            return free
-    except Exception:
-        pass
-    return 32 * 1024**3  # フォールバック 32GB
+                        return int(line.split()[1]) // 1024
+            return 0
+        except Exception:
+            return 0
 
 
-# ============================================================
-# オフロード戦略
-# ============================================================
-
-VRAM_SAFETY_MARGIN = 0.85  # VRAMの85%を使用上限とする
-
-
+# ────────────────────────────────────────────
+# オフロード計画
+# ────────────────────────────────────────────
 @dataclass
 class OffloadPlan:
-    """最適化されたオフロード配置計画"""
-    model_name: str = ""
-    gpu_layers: int = 0
+    backend: str = "cpu"
+    gpu_name: str = ""
+    vram_total_mb: int = 0
+    vram_usable_mb: int = 0
+    ram_available_mb: int = 0
+    ngl: int = 0                       # -ngl に渡す値
+    n_gpu_expert_layers: int = 0       # GPU に載るエキスパート層数
+    n_cpu_expert_layers: int = 0       # CPU に置くエキスパート層数
+    use_cpu_moe: bool = False
     override_tensor_expr: str = ""
-
-    expert_layers_on_gpu: list[int] = field(default_factory=list)
-    expert_layers_on_cpu: list[int] = field(default_factory=list)
-    dense_layers: list[int] = field(default_factory=list)
-
-    vram_usage_bytes: int = 0
-    ram_usage_bytes: int = 0
-    kv_cache_bytes: int = 0
-
-    context_size: int = 8192
-    batch_size: int = 4096
-    threads: int = 0
-
-    backend: str = "cuda"
-    device_tag: str = "CUDA0"
-    multi_gpu: bool = False
-
-    warnings: list[str] = field(default_factory=list)
-    tips: list[str] = field(default_factory=list)
-
-    def to_llama_args(self) -> list[str]:
-        args = [
-            "-ngl", str(self.gpu_layers),
-            "-c", str(self.context_size),
-            "-fa", "on",
-            "-b", str(self.batch_size),
-            "-ub", str(self.batch_size),
-            "--no-mmap",
-        ]
-        if self.threads > 0:
-            args.extend(["-t", str(self.threads)])
-        if self.override_tensor_expr:
-            args.extend(["-ot", self.override_tensor_expr])
-        return args
+    est_vram_usage_mb: float = 0
+    est_ram_usage_mb: float = 0
+    warnings: list = field(default_factory=list)
+    tips: list = field(default_factory=list)
+    fits_entirely: bool = False
 
 
-def compute_plan(
-    model: GGUFModelInfo,
-    gpus: list[GPUInfo],
-    context_size: int = 8192,
-    ram_limit_gb: Optional[float] = None,
-    threads: Optional[int] = None,
-) -> OffloadPlan:
-    """モデルとハードウェアから最適配置を計算"""
+def compute_plan(model: GGUFModelInfo, gpus: list[GPUInfo],
+                 context_size: int = 8192, ram_limit_mb: int = 0) -> OffloadPlan:
+    plan = OffloadPlan()
 
-    plan = OffloadPlan(
-        model_name=Path(model.path).stem,
-        gpu_layers=model.num_layers + 1,
-        context_size=context_size,
-        batch_size=4096,
-    )
-
-    # スレッド数
-    if threads:
-        plan.threads = threads
+    # GPU 選択 (VRAM 最大のもの)
+    if gpus:
+        gpu = max(gpus, key=lambda g: g.vram_free_mb)
+        plan.backend = gpu.backend
+        plan.gpu_name = gpu.name
+        plan.vram_total_mb = gpu.vram_total_mb
+        plan.vram_usable_mb = int(gpu.vram_free_mb * VRAM_SAFETY)
     else:
-        cpu_count = os.cpu_count() or 8
-        plan.threads = max(4, cpu_count - 2)  # OS用に2コア残す
+        plan.backend = "cpu"
+        plan.warnings.append("GPU が検出されませんでした。CPU のみで実行します。")
 
-    if not gpus:
-        # GPU無し: 全CPUモード
-        plan.gpu_layers = 0
-        plan.ram_usage_bytes = model.total_size_bytes
-        plan.tips.append("GPUが検出されませんでした。CPU専用モードで動作します。")
+    plan.ram_available_mb = get_system_ram_mb()
+    if ram_limit_mb > 0:
+        plan.ram_available_mb = min(plan.ram_available_mb, ram_limit_mb)
+
+    # KV キャッシュ推定
+    if model.n_head_kv > 0 and model.n_embd > 0 and model.n_layers > 0:
+        head_dim = model.n_embd // model.n_head if model.n_head > 0 else 128
+        kv_mb = (2 * model.n_layers * model.n_head_kv * head_dim * context_size * 2) / (1024 * 1024)
+    else:
+        kv_mb = (context_size / 1000) * KV_MB_PER_1K_TOKENS
+
+    # モデル全体が VRAM に載る場合
+    model_total_mb = model.file_size_gb * 1024
+    if model_total_mb + kv_mb < plan.vram_usable_mb:
+        plan.fits_entirely = True
+        plan.ngl = 999
+        plan.use_cpu_moe = False
+        plan.est_vram_usage_mb = model_total_mb + kv_mb
+        plan.tips.append("モデル全体が VRAM に収まります。MoE オフロードは不要です。")
         return plan
-
-    primary = gpus[0]
-    plan.backend = primary.backend
-    plan.device_tag = primary.device_tag
-    plan.multi_gpu = len(gpus) > 1
-
-    total_vram_free = sum(g.vram_free_bytes for g in gpus)
-    usable_vram = int(total_vram_free * VRAM_SAFETY_MARGIN)
-
-    # KVキャッシュ推定
-    head_dim = model.embedding_length // max(model.num_attention_heads, 1)
-    kv_heads = model.num_kv_heads or model.num_attention_heads
-    # KV: 2 (K+V) * num_layers * kv_heads * head_dim * context * 2bytes (FP16)
-    kv_estimate = 2 * model.num_layers * kv_heads * head_dim * context_size * 2
-    # DeepSeek MLA ではもっと小さいが安全側で推定
-    kv_estimate = min(kv_estimate, usable_vram // 3)
-    plan.kv_cache_bytes = kv_estimate
-
-    # 計算バッファ推定
-    compute_buf = plan.batch_size * model.embedding_length * 8
-    available = usable_vram - kv_estimate - compute_buf
 
     if not model.is_moe:
-        # --- Dense モデル ---
-        if model.total_size_bytes <= available:
-            plan.vram_usage_bytes = model.total_size_bytes
+        if model.n_layers > 0:
+            per_layer_mb = model_total_mb / model.n_layers
+            available_for_layers = plan.vram_usable_mb - kv_mb
+            if available_for_layers > 0:
+                plan.ngl = min(model.n_layers, int(available_for_layers / per_layer_mb))
+            else:
+                plan.ngl = 0
+            plan.est_vram_usage_mb = plan.ngl * per_layer_mb + kv_mb
+            plan.est_ram_usage_mb = (model.n_layers - plan.ngl) * per_layer_mb
         else:
-            bpl = model.total_size_bytes / max(model.num_layers, 1)
-            fit = int(available / bpl)
-            plan.gpu_layers = min(fit, model.num_layers)
-            plan.vram_usage_bytes = int(fit * bpl)
-            plan.ram_usage_bytes = model.total_size_bytes - plan.vram_usage_bytes
-            plan.warnings.append(
-                f"Denseモデル: VRAM不足 → {plan.gpu_layers}/{model.num_layers}層のみGPU"
-            )
+            plan.ngl = 0
+        plan.tips.append("Dense モデルです。MoE オフロードは適用されません。")
         return plan
 
-    # --- MoE モデル: 核心ロジック ---
-    always_active = model.always_active_size()
-    expert_per_layer = model.expert_size_per_layer()
-    dense_layers = model.dense_layer_ids()
-    plan.dense_layers = dense_layers
+    # ── MoE モデルの配置計算 ──
+    non_expert_mb = model.est_non_expert_gb * 1024
+    expert_total_mb = model.est_total_experts_gb * 1024
+    expert_per_layer_mb = model.est_expert_per_layer_gb * 1024
 
-    if always_active > available:
+    # まず非エキスパート部 + KV を GPU に置く
+    vram_after_base = plan.vram_usable_mb - non_expert_mb - kv_mb
+
+    if vram_after_base < 0:
+        per_layer_mb = model_total_mb / model.n_layers
+        available = plan.vram_usable_mb - kv_mb
+        plan.ngl = max(0, int(available / per_layer_mb)) if available > 0 else 0
+        plan.est_vram_usage_mb = plan.ngl * per_layer_mb + kv_mb
+        plan.est_ram_usage_mb = model_total_mb - plan.ngl * per_layer_mb
         plan.warnings.append(
-            f"常時アクティブ部分 ({always_active / 1e9:.1f}GB) が "
-            f"利用可能VRAM ({available / 1e9:.1f}GB) を超えています"
+            f"VRAM 不足: 非エキスパート部({non_expert_mb:.0f} MB) + KV({kv_mb:.0f} MB) が"
+            f" VRAM({plan.vram_usable_mb:.0f} MB) を超えています。"
+            f" 層単位分割で {plan.ngl}/{model.n_layers} 層を GPU に配置します。"
         )
-        bpl = model.total_size_bytes / max(model.num_layers, 1)
-        fit = int(available / bpl)
-        plan.gpu_layers = min(fit, model.num_layers)
-        plan.vram_usage_bytes = int(fit * bpl)
-        plan.ram_usage_bytes = model.total_size_bytes - plan.vram_usage_bytes
         return plan
 
-    # エキスパートをレイヤー順にVRAMに詰める
-    remaining = available - always_active
-    gpu_exp_layers = []
-    cpu_exp_layers = []
-
-    sorted_layer_ids = sorted(expert_per_layer.keys())
-    for lid in sorted_layer_ids:
-        layer_size = expert_per_layer[lid]
-        if remaining >= layer_size:
-            gpu_exp_layers.append(lid)
-            remaining -= layer_size
-        else:
-            cpu_exp_layers.append(lid)
-
-    plan.expert_layers_on_gpu = gpu_exp_layers
-    plan.expert_layers_on_cpu = cpu_exp_layers
-    plan.vram_usage_bytes = (
-        always_active +
-        sum(expert_per_layer[l] for l in gpu_exp_layers) +
-        kv_estimate + compute_buf
-    )
-    plan.ram_usage_bytes = sum(expert_per_layer[l] for l in cpu_exp_layers)
-
-    # RAM容量チェック
-    available_ram = get_available_ram_bytes()
-    if ram_limit_gb:
-        available_ram = min(available_ram, int(ram_limit_gb * 1e9))
-    if plan.ram_usage_bytes > available_ram * 0.8:
-        plan.warnings.append(
-            f"CPU側 ({plan.ram_usage_bytes / 1e9:.1f}GB) が "
-            f"利用可能RAM ({available_ram / 1e9:.1f}GB) の80%超"
+    # エキスパートを層ごとに GPU に入れられるだけ入れる
+    if expert_per_layer_mb > 0:
+        plan.n_gpu_expert_layers = min(
+            model.n_layers,
+            int(vram_after_base / expert_per_layer_mb)
         )
+    else:
+        plan.n_gpu_expert_layers = 0
 
-    # -ot 式の生成
-    plan.override_tensor_expr = _build_ot(
-        gpu_exp_layers, plan.device_tag, gpus
+    plan.n_cpu_expert_layers = model.n_layers - plan.n_gpu_expert_layers
+    plan.ngl = 999
+    plan.use_cpu_moe = plan.n_cpu_expert_layers > 0
+
+    plan.est_vram_usage_mb = (
+        non_expert_mb
+        + plan.n_gpu_expert_layers * expert_per_layer_mb
+        + kv_mb
     )
+    plan.est_ram_usage_mb = plan.n_cpu_expert_layers * expert_per_layer_mb
+
+    # -ot 式生成
+    if plan.use_cpu_moe:
+        plan.override_tensor_expr = "exps=CPU"
 
     # Tips
-    if cpu_exp_layers:
-        pct = len(cpu_exp_layers) / (len(gpu_exp_layers) + len(cpu_exp_layers))
+    if plan.n_cpu_expert_layers > 0:
         plan.tips.append(
-            f"エキスパートの {pct*100:.0f}% がCPU配置。"
-            f"スパース率 {model.expert_sparsity*100:.0f}% のため、"
-            f"各トークンで実際にCPUから読む量は限定的です。"
+            f"MoE スパース率 {model.sparsity * 100:.0f}% — "
+            f"各トークンで {model.n_experts_used}/{model.n_experts} エキスパートのみ使用。"
+            f" CPU にあるエキスパートが呼ばれた場合のみ PCIe 転送が発生します。"
         )
-    if plan.multi_gpu:
-        plan.tips.append(
-            "複数GPU検出。ik_llama.cpp の -sm graph で"
-            "テンソル並列も検討してください。"
+    if plan.est_ram_usage_mb > plan.ram_available_mb:
+        plan.warnings.append(
+            f"CPU RAM 不足の可能性: 推定 {plan.est_ram_usage_mb:.0f} MB 必要 "
+            f"vs 空き {plan.ram_available_mb:.0f} MB"
         )
 
     return plan
 
 
-def _build_ot(
-    gpu_layers: list[int],
-    device: str,
-    gpus: list[GPUInfo],
-) -> str:
-    """-ot (override-tensor) 引数を生成"""
-    parts = []
+    # ── MoE モデルの配置計算 ──
+    non_expert_mb = model.est_non_expert_gb * 1024
+    expert_total_mb = model.est_total_experts_gb * 1024
+    expert_per_layer_mb = model.est_expert_per_layer_gb * 1024
 
-    if gpu_layers:
-        if len(gpus) == 1:
-            regex = _layers_to_regex(gpu_layers)
-            parts.append(f"blk\\.({regex})\\.={device}")
-        else:
-            # マルチGPU: レイヤーを均等分割
-            chunk_size = max(1, len(gpu_layers) // len(gpus))
-            for i, gpu in enumerate(gpus):
-                start = i * chunk_size
-                end = start + chunk_size if i < len(gpus) - 1 else len(gpu_layers)
-                chunk = gpu_layers[start:end]
-                if chunk:
-                    regex = _layers_to_regex(chunk)
-                    parts.append(f"blk\\.({regex})\\.={gpu.device_tag}")
+    # まず非エキスパート部(Attention + Dense + Shared Expert)を GPU に置く
+    vram_after_base = plan.vram_usable_mb - non_expert_mb - kv_mb
 
-    parts.append("exps=CPU")
-    return ",".join(parts)
+    if vram_after_base < 0:
+        # 非エキスパート部すら VRAM に入らない → 層単位分割
+        per_layer_mb = model_total_mb / model.n_layers
+        available = plan.vram_usable_mb - kv_mb
+        plan.ngl = max(0, int(available / per_layer_mb)) if available > 0 else 0
+        plan.est_vram_usage_mb = plan.ngl * per_layer_mb + kv_mb
+        plan.est_ram_usage_mb = model_total_mb - plan.ngl * per_layer_mb
+        plan.warnings.append(
+            f"VRAM 不足: 非エキスパート部({non_expert_mb:.0f} MB)すら収まりません。"
+            f" 層単位分割で {plan.ngl}/{model.n_layers} 層を GPU に配置します。"
+        )
+        return plan
 
-
-def _layers_to_regex(layers: list[int]) -> str:
-    return "|".join(str(l) for l in sorted(layers))
-
-
-def _format_ranges(layers: list[int]) -> str:
-    if not layers:
-        return "(なし)"
-    ranges = []
-    s = layers[0]
-    e = s
-    for l in sorted(layers)[1:]:
-        if l == e + 1:
-            e = l
-        else:
-            ranges.append(f"{s}-{e}" if s != e else str(s))
-            s = e = l
-    ranges.append(f"{s}-{e}" if s != e else str(s))
-    return ", ".join(ranges)
-
-
-# ============================================================
-# レポート表示
-# ============================================================
-
-def _bar(ratio: float, width: int = 30) -> str:
-    filled = int(ratio * width)
-    return f"[{'█' * filled}{'░' * (width - filled)}] {ratio*100:.1f}%"
-
-
-def print_report(model: GGUFModelInfo, plan: OffloadPlan, gpus: list[GPUInfo]):
-    print(BANNER)
-
-    # --- モデル ---
-    print("  📦 モデル")
-    print(f"     ファイル       : {Path(model.path).name}")
-    print(f"     アーキテクチャ : {model.architecture}")
-    print(f"     総サイズ       : {model.total_size_bytes / 1e9:.2f} GB")
-    print(f"     レイヤー数     : {model.num_layers}")
-
-    if model.is_moe:
-        print(f"     MoE            : {model.num_experts} experts "
-              f"(Active: {model.num_experts_used})")
-        if model.has_shared_experts:
-            print(f"     Shared Experts : {model.num_shared_experts}")
-        print(f"     スパース率     : {model.expert_sparsity * 100:.1f}%")
-        print(f"     常時アクティブ : {model.always_active_size() / 1e9:.2f} GB  "
-              f"← VRAM優先")
-        print(f"     ルーティングExp: {model.routed_expert_size() / 1e9:.2f} GB  "
-              f"← CPU配置候補")
-        if model.dense_layer_ids():
-            print(f"     Denseレイヤー  : {_format_ranges(model.dense_layer_ids())}")
+    # エキスパートを層ごとに GPU に入れられるだけ入れる
+    if expert_per_layer_mb > 0:
+        plan.n_gpu_expert_layers = min(
+            model.n_layers,
+            int(vram_after_base / expert_per_layer_mb)
+        )
     else:
-        print(f"     MoE            : いいえ (Denseモデル)")
+        plan.n_gpu_expert_layers = 0
 
-    # --- ハードウェア ---
-    print(f"\n  🖥️  ハードウェア")
-    for gpu in gpus:
-        used = gpu.vram_total_bytes - gpu.vram_free_bytes
-        ratio = used / max(gpu.vram_total_bytes, 1)
-        print(f"     GPU {gpu.index}: {gpu.name} ({gpu.backend.upper()})")
-        print(f"       VRAM {_bar(ratio)} "
-              f" {gpu.vram_free_gb:.1f} / {gpu.vram_total_gb:.1f} GB 空き")
+    plan.n_cpu_expert_layers = model.n_layers - plan.n_gpu_expert_layers
+    plan.ngl = 999  # 全層を GPU に送るが、エキスパートだけ CPU に逃がす
+    plan.use_cpu_moe = plan.n_cpu_expert_layers > 0
 
-    ram_bytes = get_available_ram_bytes()
-    print(f"     RAM (利用可能) : {ram_bytes / 1e9:.1f} GB")
-    print(f"     CPUスレッド    : {plan.threads}")
+    plan.est_vram_usage_mb = (
+        non_expert_mb
+        + plan.n_gpu_expert_layers * expert_per_layer_mb
+        + kv_mb
+    )
+    plan.est_ram_usage_mb = plan.n_cpu_expert_layers * expert_per_layer_mb
 
-    # --- 配置戦略 ---
-    print(f"\n  🎯 配置戦略")
-    if model.is_moe:
-        n_gpu = len(plan.expert_layers_on_gpu)
-        n_cpu = len(plan.expert_layers_on_cpu)
-        total = n_gpu + n_cpu
-
-        print(f"     ┌─ VRAM (高速) ─────────────────────────┐")
-        print(f"     │  Attention + Dense FFN + Shared Expert │")
-        print(f"     │  = 全 {model.num_layers} レイヤー (常時アクティブ)       │")
-        if n_gpu > 0:
-            print(f"     │  + Routed Expert: {n_gpu}/{total} レイヤー       │")
-            print(f"     │    Layers: {_format_ranges(plan.expert_layers_on_gpu):<24s} │")
-        print(f"     │  KVキャッシュ: {plan.kv_cache_bytes / 1e9:.2f} GB              │")
-        print(f"     │  合計: ~{plan.vram_usage_bytes / 1e9:.1f} GB"
-              f"{' ' * max(0, 27 - len(f'{plan.vram_usage_bytes/1e9:.1f}'))}│")
-        print(f"     └───────────────────────────────────────┘")
-        print(f"            │ PCIe (選ばれたExpertのみ転送)")
-        print(f"     ┌─ RAM (大容量) ────────────────────────┐")
-        if n_cpu > 0:
-            print(f"     │  Routed Expert: {n_cpu}/{total} レイヤー          │")
-            print(f"     │    Layers: {_format_ranges(plan.expert_layers_on_cpu):<24s} │")
+    # -ot 式生成
+    if plan.use_cpu_moe:
+        if plan.n_gpu_expert_layers == 0:
+            # 全エキスパートを CPU へ
+            plan.override_tensor_expr = "exps=CPU"
         else:
-            print(f"     │  (全エキスパートがVRAMに収まりました!)   │")
-        print(f"     │  合計: ~{plan.ram_usage_bytes / 1e9:.1f} GB"
-              f"{' ' * max(0, 27 - len(f'{plan.ram_usage_bytes/1e9:.1f}'))}│")
-        print(f"     └───────────────────────────────────────┘")
-    else:
-        print(f"     Denseモデル: {plan.gpu_layers}/{model.num_layers} レイヤー → GPU")
-
-    # --- 警告 ---
-    if plan.warnings:
-        print(f"\n  ⚠️  警告")
-        for w in plan.warnings:
-            print(f"     {w}")
-
-    # --- Tips ---
-    if plan.tips:
-        print(f"\n  💡 Tips")
-        for t in plan.tips:
-            print(f"     {t}")
-
-    # --- コマンド ---
-    print(f"\n  🚀 生成コマンド")
-    args = plan.to_llama_args()
-    print(f"     llama-server -m {Path(model.path).name} \\")
-    for i, arg in enumerate(args):
-        if arg.startswith("-"):
-            if i + 1 < len(args) and not args[i + 1].startswith("-"):
-                print(f"       {arg} {args[i + 1]} \\")
+            # GPU に載せる層を列挙
+            gpu_layers = list(range(plan.n_gpu_expert_layers))
+            # 正規表現を生成
+            if len(gpu_layers) <= 10:
+                nums = "|".join(str(n) for n in gpu_layers)
+                gpu_device = "CUDA0" if plan.backend == "cuda" else "Hip0" if plan.backend == "rocm" else "Metal"
+                plan.override_tensor_expr = (
+                    f"blk\\.({nums})\\.=={gpu_device},exps=CPU"
+                )
             else:
-                print(f"       {arg} \\")
+                gpu_device = "CUDA0" if plan.backend == "cuda" else "Hip0" if plan.backend == "rocm" else "Metal"
+                # 範囲が連続なので簡略化
+                max_gpu = plan.n_gpu_expert_layers - 1
+                if max_gpu < 10:
+                    regex_part = f"[0-{max_gpu}]"
+                else:
+                    parts = []
+                    if max_gpu >= 10:
+                        parts.append("[0-9]")
+                    tens = max_gpu // 10
+                    ones = max_gpu % 10
+                    for t in range(1, tens):
+                        parts.append(f"{t}[0-9]")
+                    if tens >= 1:
+                        parts.append(f"{tens}[0-{ones}]")
+                    regex_part = "|".join(parts)
+                plan.override_tensor_expr = f"exps=CPU"
+
+    # Tips
+    if plan.n_cpu_expert_layers > 0:
+        active_pct = (model.n_experts_used / model.n_experts * 100) if model.n_experts > 0 else 0
+        plan.tips.append(
+            f"MoE スパース率 {model.sparsity * 100:.0f}% — "
+            f"各トークンで {model.n_experts_used}/{model.n_experts} エキスパートのみ使用。"
+            f" CPU にあるエキスパートが呼ばれた場合のみ PCIe 転送が発生します。"
+        )
+    if plan.est_ram_usage_mb > plan.ram_available_mb:
+        plan.warnings.append(
+            f"CPU RAM 不足の可能性: 推定 {plan.est_ram_usage_mb:.0f} MB 必要 "
+            f"vs 空き {plan.ram_available_mb:.0f} MB"
+        )
+
+    return plan
+
+
+# ────────────────────────────────────────────
+# llama.cpp 自動セットアップ
+# ────────────────────────────────────────────
+def _get_bin_dir() -> Path:
+    """MoeQun 直下の bin/ ディレクトリ"""
+    return Path(__file__).resolve().parent / BIN_DIR_NAME
+
+
+def _find_llama_server() -> Optional[Path]:
+    """llama-server バイナリを探す (bin/ → PATH)"""
+    bin_dir = _get_bin_dir()
+    if platform.system() == "Windows":
+        candidates = [
+            bin_dir / "llama-server.exe",
+            bin_dir / "llama-cli.exe",
+        ]
+    else:
+        candidates = [
+            bin_dir / "llama-server",
+            bin_dir / "llama-cli",
+        ]
+
+    for c in candidates:
+        if c.exists():
+            return c
+
+    # PATH から探す
+    for name in ["llama-server", "llama-cli", "llama-server.exe", "llama-cli.exe"]:
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+
+    return None
+
+
+def _find_llama_cli() -> Optional[Path]:
+    """llama-cli バイナリを探す"""
+    bin_dir = _get_bin_dir()
+    name = "llama-cli.exe" if platform.system() == "Windows" else "llama-cli"
+    p = bin_dir / name
+    if p.exists():
+        return p
+    found = shutil.which(name)
+    return Path(found) if found else None
+
+
+def _pick_asset_keyword(gpus: list[GPUInfo]) -> tuple[str, str]:
+    """GPU に応じたアセットキーワードと拡張子を返す"""
+    system = platform.system()
+
+    if system == "Windows":
+        ext = ".zip"
+        if gpus:
+            backend = gpus[0].backend
+            if backend == "cuda":
+                return "win-cuda-12", ext
+            elif backend == "rocm":
+                # HIP SDK があるか確認
+                hip_installed = (
+                    shutil.which("hipcc") is not None
+                    or os.path.isdir(r"C:\Program Files\AMD\ROCm")
+                )
+                if hip_installed:
+                    return "win-hip-radeon", ext
+                else:
+                    # HIP SDK なし → Vulkan 版（AMD ドライバだけで動く）
+                    return "win-vulkan-x64", ext
+        return "win-cpu-x64", ext
+
+    elif system == "Darwin":
+        ext = ".tar.gz"
+        machine = platform.machine().lower()
+        if "arm" in machine or "aarch" in machine:
+            return "macos-arm64", ext
+        else:
+            return "macos-x64", ext
+
+    else:  # Linux
+        ext = ".tar.gz"
+        if gpus:
+            backend = gpus[0].backend
+            if backend == "rocm":
+                return "ubuntu-rocm", ext
+        return "ubuntu-x64", ext
+
+
+
+def _download_with_progress(url: str, dest: Path):
+    """プログレスバー付きダウンロード"""
+    print(f"  ダウンロード中: {url}")
+    req = urllib.request.Request(url, headers={"User-Agent": "MoeQun/" + __version__})
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        total = int(resp.headers.get("Content-Length", 0))
+        downloaded = 0
+        block = 1024 * 256
+        with open(dest, "wb") as out:
+            while True:
+                chunk = resp.read(block)
+                if not chunk:
+                    break
+                out.write(chunk)
+                downloaded += len(chunk)
+                if total > 0:
+                    pct = downloaded * 100 // total
+                    bar = "#" * (pct // 2) + "-" * (50 - pct // 2)
+                    print(f"\r  [{bar}] {pct}% ({downloaded // 1024 // 1024} MB)", end="", flush=True)
+        print()
+
+
+def cmd_setup(args, gpus: list[GPUInfo]):
+    """llama.cpp バイナリを自動ダウンロード・展開"""
+    print(BANNER.format(ver=__version__))
+    print("=" * 60)
+    print("  llama.cpp セットアップ")
+    print("=" * 60)
+
+    # 既にあるかチェック
+    existing = _find_llama_server()
+    if existing and not args.force:
+        print(f"\n  llama-server は既に存在します: {existing}")
+        print("  再ダウンロードするには --force を付けてください。")
+        return
+
+    bin_dir = _get_bin_dir()
+    bin_dir.mkdir(parents=True, exist_ok=True)
+
+    # GitHub API でリリース情報取得
+    print("\n  最新リリースを確認中...")
+    req = urllib.request.Request(
+        LLAMA_CPP_RELEASES,
+        headers={"User-Agent": "MoeQun/" + __version__}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            release = json.loads(resp.read().decode())
+    except Exception as e:
+        print(f"  エラー: リリース情報の取得に失敗しました: {e}")
+        sys.exit(1)
+
+    tag = release.get("tag_name", "unknown")
+    print(f"  最新バージョン: {tag}")
+
+    # アセット選択
+    keyword, ext = _pick_asset_keyword(gpus)
+    print(f"  アセット検索: キーワード='{keyword}', GPU={gpus[0].name if gpus else 'なし'}")
+
+    assets = release.get("assets", [])
+    matching = [a for a in assets
+                if keyword in a["name"].lower() and a["name"].endswith(ext)]
+
+    if not matching:
+        # フォールバック: もっと緩い条件
+        matching = [a for a in assets
+                    if keyword.split("-")[0] in a["name"].lower()
+                    and ext in a["name"]]
+
+    if not matching:
+        print(f"  エラー: '{keyword}' に一致するアセットが見つかりません。")
+        print(f"  利用可能なアセット:")
+        for a in assets[:20]:
+            print(f"    - {a['name']}")
+        sys.exit(1)
+
+    # cudart DLL も必要か
+    asset = matching[0]
+    cudart_asset = None
+    if "cuda" in keyword:
+        cudart_matches = [a for a in assets
+                          if "cudart" in a["name"].lower() and ext in a["name"]]
+        if cudart_matches:
+            cudart_asset = cudart_matches[0]
+
+    print(f"  選択: {asset['name']} ({asset['size'] // 1024 // 1024} MB)")
+
+    # ダウンロード
+    tmp_dir = Path(tempfile.mkdtemp(prefix="moeq_"))
+    try:
+        dl_path = tmp_dir / asset["name"]
+        _download_with_progress(asset["browser_download_url"], dl_path)
+
+        # 展開
+        print(f"  展開中 → {bin_dir}")
+        if ext == ".zip":
+            with zipfile.ZipFile(dl_path, "r") as zf:
+                zf.extractall(bin_dir)
+        else:
+            with tarfile.open(dl_path, "r:gz") as tf:
+                tf.extractall(bin_dir)
+
+        # cudart DLL
+        if cudart_asset:
+            cdl_path = tmp_dir / cudart_asset["name"]
+            _download_with_progress(cudart_asset["browser_download_url"], cdl_path)
+            if ext == ".zip":
+                with zipfile.ZipFile(cdl_path, "r") as zf:
+                    zf.extractall(bin_dir)
+            else:
+                with tarfile.open(cdl_path, "r:gz") as tf:
+                    tf.extractall(bin_dir)
+
+        # 実行権限付与 (Linux/macOS)
+        if platform.system() != "Windows":
+            for f in bin_dir.rglob("llama-*"):
+                f.chmod(f.stat().st_mode | 0o755)
+
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # 確認
+    server = _find_llama_server()
+    if server:
+        print(f"\n  セットアップ完了: {server}")
+        print(f"  次のコマンドでテスト:")
+        print(f"    python {Path(__file__).name} plan -m <your_model.gguf>")
+    else:
+        print("\n  警告: llama-server が見つかりません。bin/ 内を確認してください:")
+        for f in sorted(bin_dir.rglob("*")):
+            if f.is_file():
+                print(f"    {f.relative_to(bin_dir)}")
+
+
+# ────────────────────────────────────────────
+# レポート出力
+# ────────────────────────────────────────────
+def print_report(model: GGUFModelInfo, plan: OffloadPlan, context_size: int):
+    print(BANNER.format(ver=__version__))
+    print("=" * 60)
+
+    # モデル情報
+    print(f"  モデル: {Path(model.file_path).name}")
+    print(f"  サイズ: {model.file_size_gb:.1f} GB")
+    print(f"  アーキテクチャ: {model.arch}")
+    print(f"  レイヤー数: {model.n_layers}")
+    if model.is_moe:
+        print(f"  MoE: {model.n_experts} エキスパート "
+              f"(各トークンで {model.n_experts_used} 使用)")
+        print(f"  スパース率: {model.sparsity * 100:.0f}%")
+        print(f"  エキスパート層推定: {model.est_total_experts_gb:.1f} GB "
+              f"({model.est_total_experts_gb / model.file_size_gb * 100:.0f}%)")
+        print(f"  非エキスパート部推定: {model.est_non_expert_gb:.1f} GB")
+    else:
+        print(f"  MoE: いいえ (Dense モデル)")
+
+    print()
+    print("-" * 60)
+
+    # ハードウェア
+    print(f"  GPU: {plan.gpu_name} ({plan.backend.upper()})")
+    print(f"  VRAM 合計: {plan.vram_total_mb:,} MB")
+    print(f"  VRAM 使用可能 (×{VRAM_SAFETY}): {plan.vram_usable_mb:,} MB")
+    print(f"  システム RAM 空き: {plan.ram_available_mb:,} MB")
+    print(f"  コンテキスト: {context_size:,} トークン")
+
+    print()
+    print("-" * 60)
+
+    # 配置計画
+    print("  【配置計画】")
+    if plan.fits_entirely:
+        print("  → モデル全体が VRAM に収まります ✓")
+    elif model.is_moe and plan.use_cpu_moe:
+        print(f"  → 非エキスパート部 (Attention/Dense/Shared): GPU")
+        print(f"  → エキスパート: GPU {plan.n_gpu_expert_layers} 層"
+              f" + CPU {plan.n_cpu_expert_layers} 層")
+        print(f"  → VRAM 使用推定: {plan.est_vram_usage_mb:,.0f} MB")
+        print(f"  → RAM 使用推定: {plan.est_ram_usage_mb:,.0f} MB")
+    else:
+        print(f"  → GPU {plan.ngl}/{model.n_layers} 層")
+        print(f"  → VRAM 使用推定: {plan.est_vram_usage_mb:,.0f} MB")
+        print(f"  → RAM 使用推定: {plan.est_ram_usage_mb:,.0f} MB")
+
+    # 警告
+    if plan.warnings:
+        print()
+        for w in plan.warnings:
+            print(f"  ⚠ {w}")
+
+    # Tips
+    if plan.tips:
+        print()
+        for t in plan.tips:
+            print(f"  💡 {t}")
+
+    print()
+    print("=" * 60)
+
+
+def build_llama_args(model: GGUFModelInfo, plan: OffloadPlan,
+                     context_size: int, batch_size: int = 4096,
+                     host: str = "127.0.0.1", port: int = 8080,
+                     mode: str = "server",
+                     extra_args: list = None) -> list[str]:
+    """llama-server / llama-cli 用の引数リストを構築"""
+
+    if mode == "server":
+        server_path = _find_llama_server()
+        if not server_path:
+            print("  エラー: llama-server が見つかりません。")
+            print("  先に 'python moeq.py setup' を実行してください。")
+            sys.exit(1)
+        args_list = [str(server_path)]
+    else:
+        cli_path = _find_llama_cli()
+        if not cli_path:
+            server_path = _find_llama_server()
+            if server_path:
+                args_list = [str(server_path)]
+            else:
+                print("  エラー: llama-cli/llama-server が見つかりません。")
+                print("  先に 'python moeq.py setup' を実行してください。")
+                sys.exit(1)
+        else:
+            args_list = [str(cli_path)]
+
+    args_list += ["-m", model.file_path]
+    args_list += ["-c", str(context_size)]
+    args_list += ["-ngl", str(plan.ngl)]
+
+    if model.is_moe and plan.use_cpu_moe:
+        if plan.override_tensor_expr:
+            args_list += ["-ot", plan.override_tensor_expr]
+        else:
+            args_list += ["--cpu-moe"]
+
+    args_list += ["-b", str(batch_size), "-ub", str(batch_size)]
+    args_list += ["-fa", "auto"]  # flash attention
+
+    if mode == "server":
+        args_list += ["--host", host, "--port", str(port)]
+
+    if extra_args:
+        args_list += extra_args
+
+    return args_list
+
+
+# ────────────────────────────────────────────
+# CLI サブコマンド
+# ────────────────────────────────────────────
+def cmd_plan(args):
+    model = parse_gguf(args.model)
+    gpus = detect_gpus()
+    ctx = args.context or (model.context_length if model.context_length > 0 else 8192)
+    ctx = min(ctx, 131072)  # 上限
+    plan = compute_plan(model, gpus, context_size=ctx,
+                        ram_limit_mb=int(args.ram_limit * 1024) if args.ram_limit else 0)
+    print_report(model, plan, ctx)
+
+    # コマンド表示
+    llama_args = build_llama_args(model, plan, ctx, batch_size=args.batch_size,
+                                   host=args.host, port=args.port)
+    cmd_str = " ".join(llama_args)
+    print(f"  生成コマンド:")
+    print(f"  {cmd_str}")
     print()
 
 
-# ============================================================
-# CLI
-# ============================================================
+def cmd_serve(args):
+    model = parse_gguf(args.model)
+    gpus = detect_gpus()
+    ctx = args.context or (model.context_length if model.context_length > 0 else 8192)
+    ctx = min(ctx, 131072)
+    plan = compute_plan(model, gpus, context_size=ctx,
+                        ram_limit_mb=int(args.ram_limit * 1024) if args.ram_limit else 0)
+    print_report(model, plan, ctx)
 
+    llama_args = build_llama_args(model, plan, ctx, batch_size=args.batch_size,
+                                   host=args.host, port=args.port, mode="server",
+                                   extra_args=args.extra)
+    cmd_str = " ".join(llama_args)
+    print(f"  起動コマンド:")
+    print(f"  {cmd_str}")
+    print()
+    print("  llama-server を起動します... (Ctrl+C で停止)")
+    print()
+
+    try:
+        proc = subprocess.Popen(llama_args)
+        proc.wait()
+    except KeyboardInterrupt:
+        print("\n  停止中...")
+        proc.terminate()
+        proc.wait(timeout=10)
+        print("  停止しました。")
+
+
+def cmd_cli(args):
+    model = parse_gguf(args.model)
+    gpus = detect_gpus()
+    ctx = args.context or (model.context_length if model.context_length > 0 else 8192)
+    ctx = min(ctx, 131072)
+    plan = compute_plan(model, gpus, context_size=ctx,
+                        ram_limit_mb=int(args.ram_limit * 1024) if args.ram_limit else 0)
+    print_report(model, plan, ctx)
+
+    llama_args = build_llama_args(model, plan, ctx, batch_size=args.batch_size,
+                                   mode="cli", extra_args=args.extra)
+    cmd_str = " ".join(llama_args)
+    print(f"  起動コマンド:")
+    print(f"  {cmd_str}")
+    print()
+    print("  llama-cli を起動します...")
+    print()
+
+    try:
+        proc = subprocess.Popen(llama_args)
+        proc.wait()
+    except KeyboardInterrupt:
+        print("\n  停止中...")
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def cmd_args_only(args):
+    model = parse_gguf(args.model)
+    gpus = detect_gpus()
+    ctx = args.context or (model.context_length if model.context_length > 0 else 8192)
+    ctx = min(ctx, 131072)
+    plan = compute_plan(model, gpus, context_size=ctx,
+                        ram_limit_mb=int(args.ram_limit * 1024) if args.ram_limit else 0)
+    llama_args = build_llama_args(model, plan, ctx, batch_size=args.batch_size,
+                                   host=args.host, port=args.port,
+                                   extra_args=args.extra)
+    # バイナリ部分を除く
+    print(" ".join(llama_args[1:]))
+
+
+def cmd_info(args):
+    """GGUF ファイルの情報だけ表示 (GPU 不要)"""
+    model = parse_gguf(args.model)
+    print(BANNER.format(ver=__version__))
+    print("=" * 60)
+    print(f"  ファイル: {Path(model.file_path).name}")
+    print(f"  サイズ: {model.file_size_gb:.2f} GB")
+    print(f"  アーキテクチャ: {model.arch}")
+    print(f"  レイヤー数: {model.n_layers}")
+    print(f"  埋め込み次元: {model.n_embd}")
+    print(f"  ヘッド数: {model.n_head} (KV: {model.n_head_kv})")
+    print(f"  語彙数: {model.vocab_size}")
+    print(f"  コンテキスト長: {model.context_length}")
+    if model.is_moe:
+        print(f"  MoE: はい")
+        print(f"  エキスパート数: {model.n_experts}")
+        print(f"  アクティブエキスパート: {model.n_experts_used}")
+        print(f"  スパース率: {model.sparsity * 100:.0f}%")
+        print(f"  エキスパート推定サイズ: {model.est_total_experts_gb:.1f} GB "
+              f"/ {model.file_size_gb:.1f} GB "
+              f"({model.est_total_experts_gb / model.file_size_gb * 100:.0f}%)")
+    else:
+        print(f"  MoE: いいえ")
+    print(f"  テンソル数: {len(model.tensor_names)}")
+    print("=" * 60)
+
+
+def cmd_status(args):
+    """現在の環境ステータスを表示"""
+    print(BANNER.format(ver=__version__))
+    print("=" * 60)
+    print("  【環境チェック】")
+    print()
+
+    # Python
+    print(f"  Python: {sys.version.split()[0]}")
+
+    # GPU
+    gpus = detect_gpus()
+    if gpus:
+        for g in gpus:
+            print(f"  GPU #{g.index}: {g.name} "
+                  f"({g.vram_free_mb:,}/{g.vram_total_mb:,} MB 空き) "
+                  f"[{g.backend.upper()}]")
+    else:
+        print("  GPU: 検出されませんでした")
+
+    # RAM
+    ram = get_system_ram_mb()
+    print(f"  システム RAM 空き: {ram:,} MB ({ram // 1024} GB)")
+
+    # llama.cpp
+    server = _find_llama_server()
+    if server:
+        print(f"  llama-server: {server} ✓")
+    else:
+        print(f"  llama-server: 見つかりません ✗")
+        print(f"    → 'python {Path(__file__).name} setup' で自動インストール")
+
+    print()
+    print("=" * 60)
+
+
+# ────────────────────────────────────────────
+# メイン
+# ────────────────────────────────────────────
 def main():
     parser = argparse.ArgumentParser(
         prog="moeq",
-        description=f"{__app_name__} v{__version__} - "
-                    f"MoEモデルのエキスパート自動最適配置ツール",
+        description="MoeQun (萌えキュン) — MoE Smart Expert Placement",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-使用例:
-  moeq plan -m DeepSeek-V3-Q4_K_M.gguf          # 最適配置レポート
-  moeq serve -m DeepSeek-V3-Q4_K_M.gguf         # llama-server起動
-  moeq serve -m Qwen3-MoE-235B.gguf -c 32768    # コンテキスト指定
-  moeq args -m model.gguf                        # 引数のみ出力
-        """
+        epilog=textwrap.dedent("""
+        使用例:
+          python moeq.py status                          # 環境チェック
+          python moeq.py setup                           # llama.cpp 自動取得
+          python moeq.py info -m model.gguf              # GGUF 情報表示
+          python moeq.py plan -m model.gguf              # 最適配置レポート
+          python moeq.py serve -m model.gguf             # サーバー起動
+          python moeq.py cli -m model.gguf               # 対話モード起動
+          python moeq.py args -m model.gguf              # 引数のみ出力
+        """)
     )
-    sub = parser.add_subparsers(dest="command", help="コマンド")
+    sub = parser.add_subparsers(dest="command")
 
-    # 共通引数
-    def add_common(p):
-        p.add_argument("-m", "--model", required=True,
-                       help="GGUFモデルファイルのパス")
-        p.add_argument("-c", "--context-size", type=int, default=8192)
-        p.add_argument("--ram-limit", type=float, default=None,
-                       help="RAM使用上限 (GB)")
-        p.add_argument("-t", "--threads", type=int, default=None)
+    # setup
+    p_setup = sub.add_parser("setup", help="llama.cpp バイナリを自動ダウンロード")
+    p_setup.add_argument("--force", action="store_true", help="既存バイナリを上書き")
 
-    # plan
-    p_plan = sub.add_parser("plan", help="最適配置をレポート表示")
-    add_common(p_plan)
+    # status
+    sub.add_parser("status", help="環境チェック")
 
-    # serve
-    p_serve = sub.add_parser("serve", help="llama-serverを起動")
-    add_common(p_serve)
-    p_serve.add_argument("--llama-path", default=None)
-    p_serve.add_argument("--host", default="127.0.0.1")
-    p_serve.add_argument("--port", type=int, default=8080)
-    p_serve.add_argument("extra", nargs=argparse.REMAINDER, default=[])
-
-    # cli
-    p_cli = sub.add_parser("cli", help="llama-cliを対話モードで起動")
-    add_common(p_cli)
-    p_cli.add_argument("--llama-path", default=None)
-    p_cli.add_argument("extra", nargs=argparse.REMAINDER, default=[])
-
-    # args
-    p_args = sub.add_parser("args", help="llama.cpp引数のみ出力")
-    add_common(p_args)
+    # 共通引数を持つコマンド群
+    for name, hlp in [("info", "GGUF ファイル情報表示"),
+                      ("plan", "最適配置レポート"),
+                      ("serve", "llama-server 起動"),
+                      ("cli", "llama-cli 起動"),
+                      ("args", "llama.cpp 引数のみ出力")]:
+        p = sub.add_parser(name, help=hlp)
+        p.add_argument("-m", "--model", required=True, help="GGUF ファイルパス")
+        if name != "info":
+            p.add_argument("-c", "--context", type=int, default=0,
+                           help="コンテキストサイズ (default: モデル既定)")
+            p.add_argument("--ram-limit", type=float, default=0,
+                           help="CPU RAM 上限 (GB)")
+            p.add_argument("--batch-size", type=int, default=4096,
+                           help="バッチサイズ (default: 4096)")
+            p.add_argument("--host", default="127.0.0.1", help="サーバーホスト")
+            p.add_argument("--port", type=int, default=8080, help="サーバーポート")
+            p.add_argument("extra", nargs="*", help="llama.cpp に渡す追加引数")
 
     args = parser.parse_args()
 
-    if not args.command:
+    if args.command is None:
         parser.print_help()
-        return
+        sys.exit(0)
 
-    # 実行
-    model = parse_gguf(args.model)
-    gpus = detect_gpus()
-    plan = compute_plan(
-        model, gpus,
-        context_size=args.context_size,
-        ram_limit_gb=args.ram_limit,
-        threads=args.threads,
-    )
-
-    if args.command == "args":
-        print(" ".join(plan.to_llama_args()))
-        return
-
-    print_report(model, plan, gpus)
-
-    if args.command == "plan":
-        return
-
-    # serve / cli
-    binary_name = "llama-server" if args.command == "serve" else "llama-cli"
-    llama_path = getattr(args, "llama_path", None)
-    if llama_path:
-        binary = os.path.join(llama_path, binary_name)
+    if args.command == "setup":
+        gpus = detect_gpus()
+        cmd_setup(args, gpus)
+    elif args.command == "status":
+        cmd_status(args)
+    elif args.command == "info":
+        cmd_info(args)
+    elif args.command == "plan":
+        cmd_plan(args)
+    elif args.command == "serve":
+        cmd_serve(args)
+    elif args.command == "cli":
+        cmd_cli(args)
+    elif args.command == "args":
+        cmd_args_only(args)
     else:
-        binary = shutil.which(binary_name)
-
-    if not binary:
-        print(f"\n  ❌ {binary_name} が見つかりません。")
-        print(f"     --llama-path で指定するか、PATHに追加してください。")
-        sys.exit(1)
-
-    cmd = [binary, "-m", args.model] + plan.to_llama_args()
-
-    if args.command == "serve":
-        cmd.extend(["--host", args.host, "--port", str(args.port)])
-
-    extra = getattr(args, "extra", [])
-    if extra:
-        cmd.extend(extra)
-
-    print(f"  🚀 起動中...\n")
-    print(f"  $ {' '.join(cmd)}\n")
-    os.execvp(cmd[0], cmd)
+        parser.print_help()
 
 
 if __name__ == "__main__":
